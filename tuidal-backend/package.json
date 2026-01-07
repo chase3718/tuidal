@@ -15,8 +15,10 @@
 	"dependencies": {
 		"@tidal-music/api": "^0.7.0",
 		"@tidal-music/auth": "^1.4.0",
+		"@tidal-music/player": "^0.11.2",
 		"dotenv": "^17.2.3",
-		"mpris-service": "^2.1.2"
+		"mpris-service": "^2.1.2",
+		"puppeteer": "^24.34.0"
 	},
 	"devDependencies": {
 		"@types/node": "^20.12.12",

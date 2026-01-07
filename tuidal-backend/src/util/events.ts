@@ -98,6 +98,14 @@ function Events() {
 	registerEvents(['addTrack', 'removeTrack', 'goTo']);
 	registerEvents(['activatePlaylist']);
 
+	const setPlaybackStatus = (status: 'Playing' | 'Paused' | 'Stopped') => {
+		player.playbackStatus = status;
+	};
+
+	const setMetadata = (metadata: Record<string, unknown>) => {
+		player.metadata = metadata;
+	};
+
 	const subscribe = (_event: string, _fn: (...args: unknown[]) => void) => {
 		subscriptions.push({
 			event: _event,
@@ -107,7 +115,7 @@ function Events() {
 		console.log(subscriptions);
 	};
 
-	return { subscribe };
+	return { subscribe, setPlaybackStatus, setMetadata };
 }
 
 export default Events();

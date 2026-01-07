@@ -1,4 +1,12 @@
-import { credentialsProvider, init } from '@tidal-music/auth';
+import {
+	credentialsProvider,
+	finalizeDeviceLogin,
+	finalizeLogin,
+	init,
+	initializeDeviceLogin,
+	initializeLogin,
+	type DeviceAuthorizationResponse,
+} from '@tidal-music/auth';
 
 type AuthConfig = {
 	clientId: string;
@@ -27,6 +35,33 @@ export const initAuth = async (
 	const config = resolveConfig(overrides);
 	await init(config);
 	return credentialsProvider;
+};
+
+export const beginUserLogin = async (
+	redirectUri: string,
+	overrides?: Partial<AuthConfig>,
+): Promise<string> => {
+	const config = resolveConfig(overrides);
+	await init(config);
+	return initializeLogin({ redirectUri });
+};
+
+export const completeUserLogin = async (
+	loginResponseQuery: string,
+): Promise<void> => {
+	await finalizeLogin(loginResponseQuery);
+};
+
+export const beginDeviceLogin = async (
+	overrides?: Partial<AuthConfig>,
+): Promise<DeviceAuthorizationResponse> => {
+	const config = resolveConfig(overrides);
+	await init(config);
+	return initializeDeviceLogin();
+};
+
+export const completeDeviceLogin = async (): Promise<void> => {
+	await finalizeDeviceLogin();
 };
 
 export { credentialsProvider };
