@@ -1,0 +1,113 @@
+import net from 'net';
+import fs from 'fs';
+import Player, { type PlayerEvent } from 'mpris-service';
+
+const socketPath = '/tmp/tuidal_socket';
+
+type Subscription = {
+	event: string;
+	fn: (...args: unknown[]) => void;
+};
+
+function Events() {
+	// [
+	//   {
+	//     event: String,
+	//     fn: () => {}
+	//   }
+	// ]
+	const subscriptions: Subscription[] = [];
+
+	const emit = (event: string, ...args: unknown[]) => {
+		subscriptions.forEach((sub) => {
+			if (sub.event === event) {
+				sub.fn(...args);
+			}
+		});
+	};
+
+	if (fs.existsSync(socketPath)) {
+		fs.unlinkSync(socketPath);
+	}
+
+	const unixServer = net.createServer((connection) => {
+		console.log('Client connected');
+		emit('socket:connect', connection);
+
+		connection.on('data', (data) => {
+			emit('socket:data', data, connection);
+
+			const commands = data
+				.toString('utf8')
+				.split(/\r?\n/)
+				.map((command) => command.trim())
+				.filter(Boolean);
+
+			commands.forEach((command) => emit(command, connection));
+		});
+
+		connection.on('end', () => {
+			console.log('Client disconnected');
+			emit('socket:end', connection);
+		});
+
+		connection.on('error', (err) => {
+			emit('socket:error', err, connection);
+		});
+	});
+
+	unixServer.listen(socketPath, () => {
+		console.log(`Server listening on UDS path ${socketPath}`);
+		emit('socket:listening', socketPath);
+	});
+
+	unixServer.on('close', () => {
+		console.log('Server closed, socket file unlinked.');
+		emit('socket:close');
+	});
+
+	var player = Player({
+		name: 'nodejs',
+		identity: 'Node.js media player',
+		supportedUriSchemes: ['file'],
+		supportedMimeTypes: ['audio/mpeg', 'application/ogg'],
+		supportedInterfaces: ['player'],
+	});
+
+	const registerEvents = (events: PlayerEvent[]) => {
+		events.forEach((event) => {
+			player.on(event, (...args) => emit(event, ...args));
+		});
+	};
+
+	registerEvents(['raise', 'quit', 'fullscreen']);
+	registerEvents([
+		'next',
+		'previous',
+		'pause',
+		'playpause',
+		'stop',
+		'play',
+		'seek',
+		'open',
+		'loopStatus',
+		'rate',
+		'shuffle',
+		'volume',
+	]);
+	registerEvents(['addTrack', 'removeTrack', 'goTo']);
+	registerEvents(['activatePlaylist']);
+
+	const subscribe = (_event: string, _fn: (...args: unknown[]) => void) => {
+		subscriptions.push({
+			event: _event,
+			fn: _fn,
+		});
+
+		console.log(subscriptions);
+	};
+
+	return { subscribe };
+}
+
+export default Events();

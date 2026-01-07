@@ -1,0 +1,15 @@
+{
+	"name": "tuidal-monorepo",
+	"private": true,
+	"workspaces": [
+		"tuidal",
+		"tuidal-backend"
+	],
+	"scripts": {
+		"build": "npm run -ws build",
+		"dev": "npm run -w tuidal-cli dev",
+		"dev:backend": "npm run -w tuidal-backend dev",
+		"start:backend": "npm run -w tuidal-backend start",
+		"test": "npm run -ws test"
+	}
+}
