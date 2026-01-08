@@ -10,10 +10,12 @@ import {
 	initAuth,
 } from './tidal/auth.js';
 import {
+	callTidalApi,
 	createTidalApiClient,
 	getTrack,
 	searchByType,
 	searchTopHits,
+	type ApiQueryParams,
 } from './tidal/api.js';
 import { createMpvPlayerHost } from './tidal/mpv-player-host.js';
 import { createTidalPlayerHost } from './tidal/player-host.js';
@@ -146,6 +148,90 @@ const parseJsonPayload = <T>(payload: CommandPayload): T => {
 	return JSON.parse(raw) as T;
 };
 
+const writeApiResult = (
+	connection: Socket,
+	command: string,
+	result: {
+		ok: boolean;
+		status: number;
+		data: unknown;
+		headers: Record<string, string>;
+	},
+) => {
+	if (result.ok) {
+		writeResponse(connection, command, 'ok', result);
+		return;
+	}
+	writeResponse(connection, command, 'error', {
+		message: 'api_error',
+		...result,
+	});
+};
+
+const parseQueryParams = (params: URLSearchParams): ApiQueryParams => {
+	const query: ApiQueryParams = {};
+	params.forEach((value, key) => {
+		const existing = query[key];
+		if (existing === undefined) {
+			query[key] = value;
+			return;
+		}
+		if (Array.isArray(existing)) {
+			existing.push(value);
+			return;
+		}
+		query[key] = [String(existing), value];
+	});
+	return query;
+};
+
+const parseOpenApiLink = (
+	link: string,
+): { path: string; query: ApiQueryParams } | null => {
+	try {
+		const url = new URL(link, 'https://openapi.tidal.com');
+		let path = url.pathname;
+		if (path.startsWith('/v2/')) {
+			path = path.slice(3);
+		} else if (path === '/v2') {
+			path = '/';
+		}
+		return {
+			path: path || '/',
+			query: parseQueryParams(url.searchParams),
+		};
+	} catch {
+		return null;
+	}
+};
+
+const mapPlaylistItemType = (
+	type?: string,
+): MediaProduct['productType'] | null => {
+	const normalized = type?.toLowerCase();
+	if (normalized === 'track' || normalized === 'tracks') {
+		return 'track';
+	}
+	if (normalized === 'video' || normalized === 'videos') {
+		return 'video';
+	}
+	return null;
+};
+
+const createApiCallError = (
+	message: string,
+	result: {
+		status: number;
+		ok: boolean;
+		data: unknown;
+		headers: Record<string, string>;
+	},
+): ApiCallError => {
+	const error = new Error(message) as ApiCallError;
+	error.result = result;
+	return error;
+};
+
 const resolvePlayerBackend = (): 'browser' | 'mpv' => {
 	const raw = process.env.TUIDAL_PLAYER?.toLowerCase();
 	if (raw === 'mpv') {
@@ -195,6 +281,44 @@ type QueueSetPayload =
 	  };
 
 type QueueAddPayload = MediaProductPayload[] | { items: MediaProductPayload[] };
+
+type ApiCommandPayload = {
+	base?: 'openapi' | 'v1';
+	method?: string;
+	path: string;
+	query?: ApiQueryParams;
+	body?: unknown;
+	headers?: Record<string, string>;
+};
+
+type PlaylistQueuePayload = {
+	playlistId?: string;
+	id?: string;
+	startIndex?: number;
+	shuffle?: boolean;
+	autoPlay?: boolean;
+	countryCode?: string;
+};
+
+type PlaylistItemIdentifier = {
+	id?: string;
+	type?: string;
+	meta?: { itemId?: string };
+};
+
+type PlaylistItemsResponse = {
+	data?: PlaylistItemIdentifier[];
+	links?: { next?: string };
+};
+
+type ApiCallError = Error & {
+	result?: {
+		status: number;
+		ok: boolean;
+		data: unknown;
+		headers: Record<string, string>;
+	};
+};
 
 const buildMediaProduct = (payload: MediaProductPayload): MediaProduct => {
 	if (!payload.productId) {
@@ -319,6 +443,7 @@ async function main() {
 	let nowPlaying: { mediaProduct: MediaProduct; playbackContext: PlaybackContext } | null =
 		null;
 	let lastRequestedMediaProduct: MediaProduct | null = null;
+	let pendingNextMediaProduct: MediaProduct | null = null;
 	let lastPlayerError: { detail: unknown; at: number } | null = null;
 
 	const startAuthFlow = async (): Promise<{
@@ -525,11 +650,93 @@ async function main() {
 	const clearQueue = async () => {
 		queueSynced = false;
 		const snapshot = queue.clear();
+		pendingNextMediaProduct = null;
 		if (player) {
 			await player.setNext(undefined);
 		}
 		broadcastQueue();
 		return snapshot;
+	};
+
+	const fetchPlaylistMediaProducts = async (
+		playlistId: string,
+		countryCode: string,
+	): Promise<{
+		mediaProducts: MediaProduct[];
+		total: number;
+		skipped: number;
+	}> => {
+		const allowVideos = resolvePlayerBackend() === 'browser';
+		let path = `/playlists/${encodeURIComponent(playlistId)}/relationships/items`;
+		let query: ApiQueryParams = {
+			countryCode,
+			include: ['items'],
+		};
+		const mediaProducts: MediaProduct[] = [];
+		let total = 0;
+		let skipped = 0;
+		const seenLinks = new Set<string>();
+
+		while (true) {
+			const result = await callTidalApi(authProvider, { path, query });
+			if (!result.ok) {
+				throw createApiCallError('playlist_items_failed', result);
+			}
+
+			const payload = result.data as PlaylistItemsResponse;
+			const items = Array.isArray(payload?.data) ? payload.data : [];
+			total += items.length;
+
+			for (const item of items) {
+				if (!item?.id) {
+					skipped += 1;
+					continue;
+				}
+				const productType = mapPlaylistItemType(item.type);
+				if (!productType) {
+					skipped += 1;
+					continue;
+				}
+				if (productType === 'video' && !allowVideos) {
+					skipped += 1;
+					continue;
+				}
+				const referenceId =
+					typeof item.meta?.itemId === 'string' ? item.meta.itemId : undefined;
+				const extras = referenceId ? { playlistItemId: referenceId } : undefined;
+				mediaProducts.push(
+					buildMediaProduct({
+						productId: item.id,
+						productType,
+						sourceId: playlistId,
+						sourceType: 'PLAYLIST',
+						referenceId,
+						extras,
+					}),
+				);
+			}
+
+			const nextLink = payload?.links?.next;
+			if (!nextLink) {
+				break;
+			}
+			if (seenLinks.has(nextLink)) {
+				throw new Error('playlist_pagination_loop');
+			}
+			seenLinks.add(nextLink);
+			const next = parseOpenApiLink(nextLink);
+			if (!next) {
+				throw new Error('playlist_pagination_invalid');
+			}
+			path = next.path;
+			query = {
+				...next.query,
+				countryCode,
+				include: ['items'],
+			};
+		}
+
+		return { mediaProducts, total, skipped };
 	};
 
 	const isSocketCommand = (
@@ -547,6 +754,15 @@ async function main() {
 		'now_playing',
 		'search',
 		'track',
+		'album',
+		'album_items',
+		'artist',
+		'artist_tracks',
+		'playlist',
+		'playlist_items',
+		'playlist_play',
+		'user_me',
+		'api',
 		'queue',
 		'queue_set',
 		'queue_add',
@@ -738,6 +954,383 @@ async function main() {
 		writeResponse(connection, 'track', 'ok', { track });
 	});
 
+	Events.subscribe('album', async (payload, connection) => {
+		if (!isCommandPayload(payload) || !isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('album', connection))) {
+			return;
+		}
+
+		const id = payload.args[0];
+		if (!id) {
+			writeResponse(connection, 'album', 'error', {
+				message: 'album_id_required',
+			});
+			return;
+		}
+
+		const countryCode = payload.args[1] ?? resolveCountryCode();
+		try {
+			const result = await callTidalApi(authProvider, {
+				path: `/albums/${encodeURIComponent(id)}`,
+				query: { countryCode },
+			});
+			writeApiResult(connection, 'album', result);
+		} catch (error) {
+			writeResponse(connection, 'album', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
+	Events.subscribe('album_items', async (payload, connection) => {
+		if (!isCommandPayload(payload) || !isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('album_items', connection))) {
+			return;
+		}
+
+		const id = payload.args[0];
+		if (!id) {
+			writeResponse(connection, 'album_items', 'error', {
+				message: 'album_id_required',
+			});
+			return;
+		}
+
+		const countryCode = payload.args[1] ?? resolveCountryCode();
+		const cursor = payload.args[2];
+		try {
+			const result = await callTidalApi(authProvider, {
+				path: `/albums/${encodeURIComponent(id)}/relationships/items`,
+				query: {
+					countryCode,
+					'page[cursor]': cursor,
+					include: ['items'],
+				},
+			});
+			writeApiResult(connection, 'album_items', result);
+		} catch (error) {
+			writeResponse(connection, 'album_items', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
+	Events.subscribe('artist', async (payload, connection) => {
+		if (!isCommandPayload(payload) || !isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('artist', connection))) {
+			return;
+		}
+
+		const id = payload.args[0];
+		if (!id) {
+			writeResponse(connection, 'artist', 'error', {
+				message: 'artist_id_required',
+			});
+			return;
+		}
+
+		const countryCode = payload.args[1] ?? resolveCountryCode();
+		try {
+			const result = await callTidalApi(authProvider, {
+				path: `/artists/${encodeURIComponent(id)}`,
+				query: { countryCode },
+			});
+			writeApiResult(connection, 'artist', result);
+		} catch (error) {
+			writeResponse(connection, 'artist', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
+	Events.subscribe('artist_tracks', async (payload, connection) => {
+		if (!isCommandPayload(payload) || !isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('artist_tracks', connection))) {
+			return;
+		}
+
+		const id = payload.args[0];
+		if (!id) {
+			writeResponse(connection, 'artist_tracks', 'error', {
+				message: 'artist_id_required',
+			});
+			return;
+		}
+
+		const arg1 = payload.args[1];
+		const arg2 = payload.args[2];
+		const arg3 = payload.args[3];
+		let countryCode = resolveCountryCode();
+		let collapseRaw: string | undefined;
+		let cursor: string | undefined;
+
+		if (arg1) {
+			const normalized = arg1.toLowerCase();
+			if (normalized === 'none' || normalized === 'fingerprint') {
+				collapseRaw = arg1;
+				cursor = arg2;
+			} else {
+				countryCode = arg1;
+				collapseRaw = arg2;
+				cursor = arg3;
+			}
+		}
+
+		const collapseBy =
+			collapseRaw?.toUpperCase() === 'FINGERPRINT' ? 'FINGERPRINT' : 'NONE';
+
+		try {
+			const result = await callTidalApi(authProvider, {
+				path: `/artists/${encodeURIComponent(id)}/relationships/tracks`,
+				query: {
+					countryCode,
+					collapseBy,
+					'page[cursor]': cursor,
+					include: ['tracks'],
+				},
+			});
+			writeApiResult(connection, 'artist_tracks', result);
+		} catch (error) {
+			writeResponse(connection, 'artist_tracks', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
+	Events.subscribe('playlist', async (payload, connection) => {
+		if (!isCommandPayload(payload) || !isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('playlist', connection))) {
+			return;
+		}
+
+		const id = payload.args[0];
+		if (!id) {
+			writeResponse(connection, 'playlist', 'error', {
+				message: 'playlist_id_required',
+			});
+			return;
+		}
+
+		const countryCode = payload.args[1];
+		try {
+			const result = await callTidalApi(authProvider, {
+				path: `/playlists/${encodeURIComponent(id)}`,
+				query: countryCode ? { countryCode } : undefined,
+			});
+			writeApiResult(connection, 'playlist', result);
+		} catch (error) {
+			writeResponse(connection, 'playlist', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
+	Events.subscribe('playlist_items', async (payload, connection) => {
+		if (!isCommandPayload(payload) || !isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('playlist_items', connection))) {
+			return;
+		}
+
+		const id = payload.args[0];
+		if (!id) {
+			writeResponse(connection, 'playlist_items', 'error', {
+				message: 'playlist_id_required',
+			});
+			return;
+		}
+
+		const countryCode = payload.args[1];
+		const cursor = payload.args[2];
+		try {
+			const result = await callTidalApi(authProvider, {
+				path: `/playlists/${encodeURIComponent(id)}/relationships/items`,
+				query: {
+					countryCode,
+					'page[cursor]': cursor,
+					include: ['items'],
+				},
+			});
+			writeApiResult(connection, 'playlist_items', result);
+		} catch (error) {
+			writeResponse(connection, 'playlist_items', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
+	Events.subscribe('playlist_play', async (payload, connection) => {
+		if (!isCommandPayload(payload) || !isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('playlist_play', connection))) {
+			return;
+		}
+		if (!requirePlayer('playlist_play', connection)) {
+			return;
+		}
+
+		try {
+			const raw = parseJsonPayload<PlaylistQueuePayload>(payload);
+			const playlistId = raw.playlistId ?? raw.id;
+			if (!playlistId) {
+				writeResponse(connection, 'playlist_play', 'error', {
+					message: 'playlist_id_required',
+				});
+				return;
+			}
+
+			if (raw.startIndex !== undefined && !Number.isFinite(raw.startIndex)) {
+				writeResponse(connection, 'playlist_play', 'error', {
+					message: 'start_index_invalid',
+				});
+				return;
+			}
+			if (raw.shuffle !== undefined && typeof raw.shuffle !== 'boolean') {
+				writeResponse(connection, 'playlist_play', 'error', {
+					message: 'shuffle_requires_boolean',
+				});
+				return;
+			}
+			if (raw.autoPlay !== undefined && typeof raw.autoPlay !== 'boolean') {
+				writeResponse(connection, 'playlist_play', 'error', {
+					message: 'auto_play_requires_boolean',
+				});
+				return;
+			}
+
+			const countryCode = raw.countryCode ?? resolveCountryCode();
+			const { mediaProducts, total, skipped } =
+				await fetchPlaylistMediaProducts(playlistId, countryCode);
+			if (mediaProducts.length === 0) {
+				writeResponse(connection, 'playlist_play', 'error', {
+					message: 'playlist_empty',
+					total,
+					skipped,
+				});
+				return;
+			}
+
+			const startIndex = raw.startIndex ?? 0;
+			if (startIndex < 0 || startIndex >= mediaProducts.length) {
+				writeResponse(connection, 'playlist_play', 'error', {
+					message: 'start_index_out_of_range',
+					total: mediaProducts.length,
+				});
+				return;
+			}
+
+			const snapshot = queue.setQueue(mediaProducts, {
+				startIndex,
+				shuffle: raw.shuffle ?? false,
+			});
+
+			queueSynced = Boolean(snapshot.current);
+			pendingNextMediaProduct = null;
+
+			if (snapshot.current) {
+				lastRequestedMediaProduct = snapshot.current;
+				await player.load(snapshot.current);
+				await player.setNext(snapshot.next ?? undefined);
+				if (raw.autoPlay ?? true) {
+					await player.play();
+				}
+			}
+
+			writeResponse(connection, 'playlist_play', 'ok', {
+				queue: snapshot,
+				total,
+				skipped,
+			});
+			broadcastQueue();
+		} catch (error) {
+			if (error && typeof error === 'object' && 'result' in error) {
+				const detail = (error as ApiCallError).result;
+				writeResponse(connection, 'playlist_play', 'error', {
+					message: 'playlist_fetch_failed',
+					...detail,
+				});
+				return;
+			}
+			writeResponse(connection, 'playlist_play', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
+	Events.subscribe('user_me', async (_payload, connection) => {
+		if (!isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('user_me', connection))) {
+			return;
+		}
+
+		try {
+			const result = await callTidalApi(authProvider, {
+				path: '/users/me',
+			});
+			writeApiResult(connection, 'user_me', result);
+		} catch (error) {
+			writeResponse(connection, 'user_me', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
+	Events.subscribe('api', async (payload, connection) => {
+		if (!isCommandPayload(payload) || !isSocket(connection)) {
+			return;
+		}
+
+		if (!(await requireUserAuth('api', connection))) {
+			return;
+		}
+
+		try {
+			const raw = parseJsonPayload<ApiCommandPayload>(payload);
+			if (!raw?.path) {
+				writeResponse(connection, 'api', 'error', {
+					message: 'path_required',
+				});
+				return;
+			}
+
+			const result = await callTidalApi(authProvider, {
+				base: raw.base,
+				method: raw.method,
+				path: raw.path,
+				query: raw.query,
+				body: raw.body,
+				headers: raw.headers,
+			});
+			writeApiResult(connection, 'api', result);
+		} catch (error) {
+			writeResponse(connection, 'api', 'error', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	});
+
 	Events.subscribe('queue', (_payload, connection) => {
 		if (!isSocket(connection)) {
 			return;
@@ -784,6 +1377,7 @@ async function main() {
 			});
 
 			queueSynced = Boolean(snapshot.current);
+			pendingNextMediaProduct = null;
 
 			if (snapshot.current) {
 				lastRequestedMediaProduct = snapshot.current;
@@ -829,6 +1423,7 @@ async function main() {
 			const hadItems = queue.hasItems();
 			const mediaProducts = items.map(buildMediaProduct);
 			const snapshot = queue.append(mediaProducts);
+			pendingNextMediaProduct = null;
 			if (!hadItems) {
 				queueSynced = false;
 			}
@@ -872,6 +1467,32 @@ async function main() {
 		}
 
 		if (!queueSynced || !queue.hasItems()) {
+			if (pendingNextMediaProduct) {
+				const nextMediaProduct = pendingNextMediaProduct;
+				pendingNextMediaProduct = null;
+				try {
+					lastRequestedMediaProduct = nextMediaProduct;
+					await player.setNext(undefined);
+					await player.load(nextMediaProduct);
+					await player.play();
+					if (fromSocket) {
+						writeResponse(connection, 'next', 'ok', {
+							mediaProduct: nextMediaProduct,
+						});
+					}
+					return;
+				} catch (error) {
+					if (fromSocket) {
+						writeResponse(connection, 'next', 'error', {
+							message: error instanceof Error ? error.message : String(error),
+						});
+					} else {
+						console.error('Failed to advance next item:', error);
+					}
+					return;
+				}
+			}
+
 			if (fromSocket) {
 				writeResponse(connection, 'next', 'error', {
 					message: 'queue_not_ready',
@@ -925,6 +1546,32 @@ async function main() {
 		}
 
 		if (!queueSynced || !queue.hasItems()) {
+			try {
+				const active = await player.getMediaProduct();
+				if (active) {
+					const wasPlaying = player.getPlaybackState() === 'PLAYING';
+					await player.seek(0);
+					if (wasPlaying) {
+						await player.play();
+					}
+					if (fromSocket) {
+						writeResponse(connection, 'previous', 'ok', {
+							mediaProduct: active,
+						});
+					}
+					return;
+				}
+			} catch (error) {
+				if (fromSocket) {
+					writeResponse(connection, 'previous', 'error', {
+						message: error instanceof Error ? error.message : String(error),
+					});
+				} else {
+					console.error('Failed to restart current item:', error);
+				}
+				return;
+			}
+
 			if (fromSocket) {
 				writeResponse(connection, 'previous', 'error', {
 					message: 'queue_not_ready',
@@ -1035,6 +1682,8 @@ async function main() {
 			if (queue.hasItems()) {
 				await clearQueue();
 			}
+			pendingNextMediaProduct = null;
+			await player.setNext(undefined);
 			lastRequestedMediaProduct = mediaProduct;
 			await player.load(
 				mediaProduct,
@@ -1075,12 +1724,14 @@ async function main() {
 				await clearQueue();
 			}
 			if (!raw) {
+				pendingNextMediaProduct = null;
 				await player.setNext(undefined);
 				writeResponse(connection, 'set_next', 'ok', { mediaProduct: null });
 				return;
 			}
 
 			const mediaProduct = buildMediaProduct(raw);
+			pendingNextMediaProduct = mediaProduct;
 			await player.setNext(mediaProduct);
 			writeResponse(connection, 'set_next', 'ok', { mediaProduct });
 		} catch (error) {
@@ -1151,6 +1802,12 @@ async function main() {
 				playbackContext: PlaybackContext;
 			};
 			lastRequestedMediaProduct = nowPlaying.mediaProduct;
+			if (
+				pendingNextMediaProduct &&
+				isSameMediaProduct(pendingNextMediaProduct, nowPlaying.mediaProduct)
+			) {
+				pendingNextMediaProduct = null;
+			}
 			if (queue.hasItems()) {
 				const matched = queue.syncToMediaProduct(nowPlaying.mediaProduct);
 				queueSynced = matched;

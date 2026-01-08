@@ -61,7 +61,7 @@ const V1_API_BASE = 'https://api.tidal.com/v1';
 const RETRY_DELAY_MS = 750;
 const MAX_RETRIES = 2;
 
-type ApiQueryParams = Record<
+export type ApiQueryParams = Record<
 	string,
 	string | number | boolean | string[] | undefined
 >;
@@ -115,6 +115,147 @@ const apiGet = async (
 	}
 
 	return payload;
+};
+
+export type ApiBase = 'openapi' | 'v1';
+
+export type ApiCallOptions = {
+	base?: ApiBase;
+	method?: string;
+	path: string;
+	query?: ApiQueryParams;
+	headers?: Record<string, string>;
+	body?: unknown;
+};
+
+export type ApiCallResult = {
+	status: number;
+	ok: boolean;
+	data: unknown;
+	headers: Record<string, string>;
+};
+
+const normalizePath = (path: string): string => {
+	const trimmed = path.trim();
+	if (!trimmed) {
+		throw new Error('API path is required.');
+	}
+	if (/^https?:\/\//i.test(trimmed)) {
+		throw new Error('API path must be relative (for example /tracks/123).');
+	}
+	return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+};
+
+const buildQueryParams = (params?: ApiQueryParams): URLSearchParams => {
+	const searchParams = new URLSearchParams();
+	if (!params) {
+		return searchParams;
+	}
+	for (const [key, value] of Object.entries(params)) {
+		if (value === undefined) {
+			continue;
+		}
+		if (Array.isArray(value)) {
+			for (const item of value) {
+				searchParams.append(key, String(item));
+			}
+		} else {
+			searchParams.set(key, String(value));
+		}
+	}
+	return searchParams;
+};
+
+const mergeHeaders = (
+	base: Record<string, string>,
+	extra?: Record<string, string>,
+): Record<string, string> => {
+	const merged: Record<string, string> = { ...base };
+	if (!extra) {
+		return merged;
+	}
+	for (const [key, value] of Object.entries(extra)) {
+		if (value === undefined || value === null) {
+			continue;
+		}
+		merged[key] = String(value);
+	}
+	return merged;
+};
+
+export const callTidalApi = async (
+	provider: CredentialsProvider,
+	options: ApiCallOptions,
+): Promise<ApiCallResult> => {
+	const credentials = await provider.getCredentials();
+	const token = credentials?.token;
+	if (!token) {
+		throw new Error('User login required (missing access token).');
+	}
+
+	const base = options.base === 'v1' ? 'v1' : 'openapi';
+	const baseUrl = base === 'v1' ? V1_API_BASE : OPEN_API_BASE;
+	const path = normalizePath(options.path);
+	const url = new URL(`${baseUrl}${path}`);
+	const query = buildQueryParams(options.query);
+	if (query.toString()) {
+		url.search = query.toString();
+	}
+
+	const method = (options.method ?? 'GET').toUpperCase();
+	const defaultHeaders: Record<string, string> = {
+		accept: base === 'v1' ? 'application/json' : 'application/vnd.api+json',
+		authorization: `Bearer ${token}`,
+	};
+
+	const headers = mergeHeaders(defaultHeaders, options.headers);
+
+	const hasBody = options.body !== undefined && options.body !== null;
+	if (hasBody && (method === 'GET' || method === 'HEAD')) {
+		throw new Error(`Body is not allowed for ${method} requests.`);
+	}
+
+	let body: string | undefined;
+	if (hasBody) {
+		body =
+			typeof options.body === 'string'
+				? options.body
+				: JSON.stringify(options.body);
+		const hasContentType = Object.keys(headers).some(
+			(key) => key.toLowerCase() === 'content-type',
+		);
+		if (!hasContentType) {
+			headers['content-type'] = 'application/json';
+		}
+	}
+
+	const response = await fetch(url.toString(), {
+		method,
+		headers,
+		body,
+	});
+
+	const responseHeaders: Record<string, string> = {};
+	response.headers.forEach((value, key) => {
+		responseHeaders[key] = value;
+	});
+
+	const text = await response.text();
+	let data: unknown = null;
+	if (text) {
+		try {
+			data = JSON.parse(text);
+		} catch {
+			data = text;
+		}
+	}
+
+	return {
+		status: response.status,
+		ok: response.ok,
+		data,
+		headers: responseHeaders,
+	};
 };
 
 const extractUrlFromManifest = (manifest: string): string | undefined => {

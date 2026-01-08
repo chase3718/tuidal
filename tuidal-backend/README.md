@@ -115,6 +115,101 @@ track 75413016 NO
 
 Returns track details from the Tidal API.
 
+### album <id> [countryCode]
+
+```
+album 251380836 US
+```
+
+Returns album details from the Tidal API.
+
+### album_items <id> [countryCode] [cursor]
+
+```
+album_items 251380836 US
+```
+
+Returns album items (tracks). Provide a `cursor` to page.
+
+### artist <id> [countryCode]
+
+```
+artist 1566 US
+```
+
+Returns artist details from the Tidal API.
+
+### artist_tracks <id> [countryCode] [collapseBy] [cursor]
+
+```
+artist_tracks 1566 US NONE
+artist_tracks 1566 US FINGERPRINT
+```
+
+Returns artist tracks. `collapseBy` defaults to `NONE`. Provide a `cursor` to page.
+
+### playlist <id> [countryCode]
+
+```
+playlist 550e8400-e29b-41d4-a716-446655440000 US
+```
+
+Returns playlist details from the Tidal API.
+
+### playlist_items <id> [countryCode] [cursor]
+
+```
+playlist_items 550e8400-e29b-41d4-a716-446655440000 US
+```
+
+Returns playlist items (tracks). Provide a `cursor` to page.
+
+### playlist_play <json>
+
+Loads a playlist into the backend queue and optionally starts playback.
+
+```bash
+playlist_play {"playlistId":"550e8400-e29b-41d4-a716-446655440000","startIndex":0,"shuffle":false,"autoPlay":true,"countryCode":"US"}
+```
+
+Payload fields:
+
+- `playlistId` (required)
+- `startIndex` (optional, default `0`)
+- `shuffle` (optional, default `false`)
+- `autoPlay` (optional, default `true`)
+- `countryCode` (optional, default from env)
+
+Response includes `queue`, `total` items fetched, and `skipped` items not supported by the current backend.
+
+### user_me
+
+```
+user_me
+```
+
+Returns the current logged-in user profile.
+
+### api <json>
+
+Generic API call for advanced usage. JSON payload must be on the same line.
+
+```bash
+api {"path":"/albums/251380836","query":{"countryCode":"US"}}
+api {"method":"GET","base":"v1","path":"/tracks/75413016/playbackinfopostpaywall","query":{"audioquality":"HIGH","playbackmode":"STREAM","assetpresentation":"FULL","countryCode":"US"}}
+```
+
+Payload fields:
+
+- `path` (required, relative to the API base)
+- `base` (optional: `openapi` or `v1`, default `openapi`)
+- `method` (optional, default `GET`)
+- `query` (optional object of query params)
+- `body` (optional JSON body)
+- `headers` (optional header overrides)
+
+Response data includes `{ status, ok, data, headers }`.
+
 ### queue
 
 ```
@@ -210,7 +305,7 @@ next
 previous
 ```
 
-Skips within the active queue (if any).
+Skips within the active queue. If no queue is active, `next` uses the most recent `set_next` (if any) and `previous` restarts the current track.
 
 ### shuffle on|off|toggle
 
