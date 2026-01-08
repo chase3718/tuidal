@@ -202,6 +202,16 @@ export class TidalPlayerHost extends EventEmitter {
 		}, seconds);
 	}
 
+	async getMediaProduct(): Promise<MediaProduct | null> {
+		const page = this.ensurePage();
+		return page.evaluate(() => {
+			const scope = globalThis as unknown as {
+				tuidalApi: { getMediaProduct: () => MediaProduct | null };
+			};
+			return scope.tuidalApi.getMediaProduct();
+		});
+	}
+
 	async setNext(
 		mediaProduct?: MediaProduct,
 		sessionTags: string[] = [],
@@ -334,6 +344,7 @@ export class TidalPlayerHost extends EventEmitter {
 					seek: (value: number) => Promise<unknown>;
 					setNext: (product?: MediaProduct, tags?: string[]) => Promise<void>;
 					getPlaybackState: () => PlaybackState;
+					getMediaProduct: () => MediaProduct | null;
 				};
 			};
 
@@ -382,6 +393,7 @@ export class TidalPlayerHost extends EventEmitter {
 					seek: (value) => player.seek(value),
 					setNext: (product, tags) => player.setNext(product, tags),
 					getPlaybackState: () => player.getPlaybackState(),
+					getMediaProduct: () => player.getMediaProduct(),
 				};
 			});
 		});
