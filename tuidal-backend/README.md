@@ -405,15 +405,15 @@ If you change scopes or the client unique key, delete the stored credentials (vi
 
 ## Playback Backend
 
-By default the backend uses the TIDAL Player SDK in headless Chromium. To use mpv for audio output instead:
+By default the backend uses mpv for playback. To use the TIDAL Player SDK in headless Chromium instead:
 
 ```
-TUIDAL_PLAYER=mpv
-TUIDAL_MPV_PATH=/usr/bin/mpv
+TUIDAL_PLAYER=browser
 ```
 
 Notes:
 
 - mpv must be installed on the host system.
-- The mpv backend currently supports `track` playback only.
+- Set `TUIDAL_MPV_PATH` if mpv is not on your `PATH`.
+- The mpv backend currently supports `track` playback only (playlist videos are skipped).
 - You can enable verbose event logging with `TUIDAL_LOG_EVENTS=true`.
