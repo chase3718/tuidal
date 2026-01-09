@@ -234,10 +234,10 @@ const createApiCallError = (
 
 const resolvePlayerBackend = (): 'browser' | 'mpv' => {
 	const raw = process.env.TUIDAL_PLAYER?.toLowerCase();
-	if (raw === 'mpv') {
-		return 'mpv';
+	if (raw === 'browser') {
+		return 'browser';
 	}
-	return 'browser';
+	return 'mpv';
 };
 
 const shouldLogEvents = process.env.TUIDAL_LOG_EVENTS !== 'false';
