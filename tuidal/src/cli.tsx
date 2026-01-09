@@ -1,29 +1,11 @@
 #!/usr/bin/env node
-import React from 'react';
 import {render} from 'ink';
-import meow from 'meow';
 import App from './app.js';
+import {SocketProvider} from './contexts/socket.js';
 
-const cli = meow(
-	`
-	Usage
-	  $ tuidal
-
-	Options
-		--name  Your name
-
-	Examples
-	  $ tuidal --name=Jane
-	  Hello, Jane
-`,
-	{
-		importMeta: import.meta,
-		flags: {
-			name: {
-				type: 'string',
-			},
-		},
-	},
+const {waitUntilExit} = render(
+	<SocketProvider>
+		<App />
+	</SocketProvider>,
 );
-
-render(<App name={cli.flags.name} />);
+waitUntilExit();
